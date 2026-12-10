@@ -51,6 +51,7 @@ from ..guards import GuardBuilder, install_guard
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
+    ConstDictKeySource,
     DictGetItemSource,
     GetItemSource,
     is_constant_source,
@@ -78,6 +79,7 @@ from .base import (
     NO_SUCH_SUBOBJ,
     readonly_setter,
     type_qualified_name,
+    ValueMutationNew,
     VariableTracker,
 )
 from .constant import ConstantVariable
@@ -144,6 +146,31 @@ def vt_identity_compare(
     # Binding equality permits fresh wrappers; identity observations do not.
     if guard_identity:
         left, right = left.unwrap(), right.unwrap()
+        if (
+            a
+            and b
+            and a != b
+            and (isinstance(a, ConstDictKeySource) or isinstance(b, ConstDictKeySource))
+            and not is_constant_source(a)
+            and not is_constant_source(b)
+            and type(left) is type(right)
+            and isinstance(
+                left, (variables.NamedTupleVariable, variables.FrozenDataClassVariable)
+            )
+        ):
+            from ..symbolic_convert import InstructionTranslator
+
+            tx = InstructionTranslator.current_tx()
+            same = tx.output.resolve_source_value(a) is tx.output.resolve_source_value(
+                b
+            )
+            check = (
+                GuardBuilder.DUPLICATE_INPUT
+                if same
+                else GuardBuilder.NOT_DUPLICATE_INPUT
+            )
+            install_guard(a.make_guard(partial(check, source_b=b)))
+            return ConstantVariable.create(same)
         if (
             isinstance(left, variables.BoundBuiltinMethodVariable)
             and isinstance(right, variables.BoundBuiltinMethodVariable)
@@ -2972,6 +2999,16 @@ def object_generic_getattr(
     if getattr_result is not None:
         return getattr_result
 
+    if type(obj) is variables.OrderedDictVariable or isinstance(
+        obj, variables.BaseDictViewVariable
+    ):
+        raise_observed_exception(
+            AttributeError,
+            tx,
+            args=[f"'{type_qualified_name(py_type)}' object has no attribute '{name}'"],
+            kwargs={"name": ConstantVariable.create(name), "obj": obj},
+        )
+
     # Step 7: Attribute not found. With generic tp_getattro, no instance
     # __dict__ and no __getattr__, the MRO walk was the whole lookup, so this
     # is CPython's AttributeError; otherwise signal the caller to fall back.
@@ -3120,7 +3157,11 @@ def generic_hasattr_str(
                 and inspect.getattr_static(obj.value, name, NO_SUCH_SUBOBJ)
                 is NO_SUCH_SUBOBJ
             )
-            if obj.source and not found_by_user_getattr:
+            if (
+                obj.source
+                and not is_constant_source(obj.source)
+                and not found_by_user_getattr
+            ):
                 install_guard(
                     obj.source.make_guard(
                         functools.partial(GuardBuilder.HASATTR, attr=name)
@@ -3131,7 +3172,7 @@ def generic_hasattr_str(
         tx.exn_vt_stack.clear_current_exception()
         # No CPython analogue. A False answer rests on the attribute staying
         # absent, and nothing else guards that.
-        if obj.source:
+        if obj.source and not is_constant_source(obj.source):
             install_guard(
                 obj.source.make_guard(
                     functools.partial(GuardBuilder.HASATTR, attr=name)
@@ -3276,6 +3317,14 @@ def object_generic_setattr_str(
                         "reload it from.",
                         hints=[*graph_break_hints.SUPPORTABLE],
                     )
+            if type(obj) is variables.OrderedDictVariable and not isinstance(
+                obj.mutation_type, ValueMutationNew
+            ):
+                obj.unsupported_instance_state(
+                    "attribute mutation",
+                    f"cannot replay a change to input attribute {name!r}",
+                    hint="Set or delete the attribute outside the compiled region.",
+                )
             if obj.is_tensor() or isinstance(obj, variables.PythonModuleVariable):
                 # handle_traced_output leaves aliased Tensor outputs untracked
                 # (repeated objects, returned inputs): replaying onto them as

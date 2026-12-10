@@ -3816,7 +3816,7 @@ class DictBuiltinVariable(TypeVariable):
             obj = args[0].realize()
             if isinstance(obj, ConstDictVariable):
                 obj.check_base_dict_mutation(name)
-            if name == "__repr__":
+            if name in (*_RICH_CMP_DUNDERS, "__repr__", "__iter__"):
                 if not isinstance(obj, ConstDictVariable):
                     unimplemented(
                         gb_type="Unsupported builtin dictionary storage operation",
@@ -4501,6 +4501,10 @@ class SetBuiltinVariable(TypeVariable):
 
         s = SetVariable([], mutation_type=ValueMutationNew())
         s.call_method(tx, "update", [args[0]], kwargs)
+        if type(args[0]) in (ListVariable, TupleVariable) or (
+            isinstance(args[0], ConstantVariable) and type(args[0].value) is str
+        ):
+            s.sequential_version = dict_version(s.items)
         return s
 
 
@@ -4559,7 +4563,12 @@ class FrozenSetBuiltinVariable(TypeVariable):
             items = list(args[0].items.keys())
         else:
             items = unpack_iterable(tx, args[0])
-        return FrozensetVariable(items, mutation_type=ValueMutationNew())
+        result = FrozensetVariable(items, mutation_type=ValueMutationNew())
+        if type(args[0]) in (ListVariable, TupleVariable) or (
+            isinstance(args[0], ConstantVariable) and type(args[0].value) is str
+        ):
+            result.sequential_version = dict_version(result.items)
+        return result
 
 
 # pyrefly: ignore [deprecated]
