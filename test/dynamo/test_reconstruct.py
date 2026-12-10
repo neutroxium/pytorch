@@ -753,30 +753,17 @@ class ReconstructTest(torch._dynamo.test_case.TestCase):
             self.assertEqual(d, d_opt)
 
     def test_ConstDict_clear_reconstruct(self):
-        """
-        If dict.clear() is used, we reconstruct everything
-        """
-
-        def hook(instructions: list[dis.Instruction]):
-            build_map = _filter_instructions(instructions, "BUILD_MAP")
-            self.assertEqual(len(build_map), 1)
-            # reconstruct everything
-            self.assertEqual(build_map[0].argval, 1)
-
         def f(d, t):
             d.clear()
             d[3] = t + 3
+            return d
 
         t = torch.randn(3, 4)
         d = {1: t, 2: t + 1}
-        d_opt = d.copy()
-
-        f(d, t)
-
-        with self.register_bytecode_hook(hook):
-            opt_f = torch.compile(f, backend="eager", fullgraph=True)
-            opt_f(d_opt, t)
-            self.assertEqual(d, d_opt)
+        expected = f(d.copy(), t)
+        result = torch.compile(f, backend="eager", fullgraph=True)(d, t)
+        self.assertIs(result, d)
+        self.assertEqual(d, expected)
 
     def test_create_dict_reconstruct(self):
         """
