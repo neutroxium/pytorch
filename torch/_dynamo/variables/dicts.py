@@ -1013,7 +1013,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 '`fn(d["a"])` instead of iterating the dictionary.'
             ),
         )
-        return DictIterator.create(self.storage_items)
+        return DictIterator.create(self.storage_items, owner=self)
 
     def tp_init_impl(
         self,
@@ -1916,7 +1916,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         from .iter import DictIterator
 
         self.install_dict_order_guard(tx)
-        return DictIterator.create(self.items, ordered=True)
+        return DictIterator.create(self.items, ordered=True, owner=self)
 
     # OrderedDict-exclusive C methods, declared like CPython's odict tp_methods.
     # move_to_end is odict-only; popitem honors last= (vs dict's LIFO popitem).
@@ -2890,7 +2890,7 @@ class DictKeysVariable(BaseDictViewVariable):
         from .iter import DictKeysIterator
 
         self.install_order_guard(tx)
-        return DictKeysIterator.create(self.iteration_items, ordered=self.is_ordered)
+        return DictKeysIterator.create(self)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -2975,7 +2975,7 @@ class DictValuesVariable(BaseDictViewVariable):
             install_guard(owner.make_guard(GuardBuilder.ORDERED_DICT_ORDER_MATCH))
         else:
             self.install_order_guard(tx)
-        return DictValuesIterator.create(self.iteration_items, ordered=self.is_ordered)
+        return DictValuesIterator.create(self)
 
     def debug_repr(self) -> str:
         if not self.view_items:
@@ -3077,7 +3077,7 @@ class DictItemsVariable(BaseDictViewVariable):
         from .iter import DictItemsIterator
 
         self.install_order_guard(tx)
-        return DictItemsIterator.create(self.iteration_items, ordered=self.is_ordered)
+        return DictItemsIterator.create(self)
 
     tp_methods = {
         "isdisjoint": Method(BaseDictViewVariable.isdisjoint),
