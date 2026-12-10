@@ -165,9 +165,11 @@ def _vt_cls_modeling(vt: VariableTracker, py_type: type) -> type | None:
         types = cpython_type if isinstance(cpython_type, tuple) else (cpython_type,)
         if py_type not in types:
             continue
-        # A SymNodeVariable also models int/float/bool, but other classes'
-        # impls fold constants and cannot run on a symbolic value.
-        if isinstance(vt, variables.SymNodeVariable) and not isinstance(vt, subclass):
+        # Symbolic scalars and unmodeled frozendict subclasses lack the specialized storage.
+        if (
+            isinstance(vt, variables.SymNodeVariable)
+            or issubclass(subclass, variables.FrozenDictVariable)
+        ) and not isinstance(vt, subclass):
             continue
         return subclass
     # An exact py_type instance has no Python overrides, so its own VT's slots
