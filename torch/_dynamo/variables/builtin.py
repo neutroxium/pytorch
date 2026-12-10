@@ -107,6 +107,7 @@ from .object_protocol import (
     _resolve_descriptor_get,
     binary_iop,
     binary_op,
+    call_python_type_check,
     generic_delitem,
     generic_getattr,
     generic_getitem,
@@ -119,6 +120,7 @@ from .object_protocol import (
     generic_setitem,
     generic_size,
     generic_str,
+    guard_mro_identity,
     maybe_get_python_type,
     mro_lookup,
     object_generic_setattr,
@@ -2731,6 +2733,11 @@ class BuiltinVariable(TypeVariable):
             # pyrefly: ignore [unbound-name]
             return VariableTracker.build(tx, isinstance(arg_type, isinstance_type))
 
+        class_source = TypeSource(arg.source) if arg.source is not None else None
+        if class_source is None and isinstance(arg, UserDefinedObjectVariable):
+            class_source = arg.cls_source
+        guard_mro_identity(tx, arg_type, class_source)
+
         # Mirror CPython's object_recursive_isinstance: nested tuples and
         # unions are flattened, and members are validated and checked left to
         # right, stopping at the first match. A member whose metaclass supplies
@@ -2738,14 +2745,21 @@ class BuiltinVariable(TypeVariable):
         # with the real isinstance() whenever Dynamo has the object. Only that
         # branch reads the object, so a lazy constant stays unrealized -- and
         # keeps its weaker type-only guard -- until such a member is reached.
-        pending: list[Any] = [isinstance_type]
+        pending = [isinstance_type_var]
         while pending:
-            member = pending.pop()
+            member_var = pending.pop()
+            member = member_var.as_python_constant()
             if isinstance(member, tuple):
-                pending.extend(reversed(member))
+                pending.extend(reversed(member_var.unpack_var_sequence(tx)))
                 continue
             if isinstance(member, types.UnionType):
-                pending.extend(reversed(typing.get_args(member)))
+                args_source = member_var.source and AttrSource(
+                    member_var.source, "__args__"
+                )
+                members = VariableTracker.build(
+                    tx, typing.get_args(member), args_source
+                )
+                pending.extend(reversed(members.unpack_var_sequence(tx)))
                 continue
             if not (
                 isinstance(member, type)
@@ -2764,7 +2778,20 @@ class BuiltinVariable(TypeVariable):
             # a metaclass deriving from ABCMeta) hooks the check just as much as
             # one defined directly. For a plain class this yields
             # type.__instancecheck__, whose answer is issubclass() below.
-            instancecheck = getattr(type(member), "__instancecheck__", None)
+            instancecheck = mro_lookup(type(member), "__instancecheck__")
+            if (
+                isinstance(instancecheck, types.FunctionType)
+                and instancecheck is not abc.ABCMeta.__instancecheck__
+                and instancecheck not in _VALUE_INDEPENDENT_INSTANCECHECKS
+            ):
+                if arg_type is member:
+                    return VariableTracker.build(tx, True)
+                result = call_python_type_check(
+                    tx, member_var, arg, "__instancecheck__", instancecheck
+                )
+                if not pending or result.as_python_constant():
+                    return result
+                continue
             # A class based hook reads only type(obj), so issubclass() is exact
             # and a lazy constant keeps its weaker TYPE_MATCH guard. For the
             # exact builtins in _VALUE_INDEPENDENT_TYPES an attribute based hook
