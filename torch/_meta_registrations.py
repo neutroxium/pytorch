@@ -50,6 +50,8 @@ from torch.utils._quantize_tensor_validation import (
     _get_quant_format,
     _quantize_tensor_dual_validate_inputs,
     _quantize_tensor_validate_inputs,
+    _TensorQuantFormat,
+    _validate_precalculated_scales,
 )
 
 
@@ -7676,6 +7678,7 @@ def meta_quantize_tensor(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7696,6 +7699,8 @@ def meta_quantize_tensor(
     axes = _quantize_tensor_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(quant_format, input, axes, precalculated_scale)
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -7704,6 +7709,7 @@ def meta_quantize_tensor(
         False,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
+        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
     )
 
 
@@ -7716,6 +7722,8 @@ def meta_quantize_tensor_dual(
     scaling_algorithm: int,
     swizzle_type: int,
     scaling_type_use_square_block_size: bool = False,
+    precalculated_scale0: list[torch.Tensor] | None = None,
+    precalculated_scale1: list[torch.Tensor] | None = None,
 ) -> list[torch.Tensor]:
     from torch._native.ops.quantize_tensor.blockscaled_tma.blockscaled_tma_layout import (
         _get_quant_block_size,
@@ -7735,6 +7743,21 @@ def meta_quantize_tensor_dual(
     axes = _quantize_tensor_dual_validate_inputs(
         quant_format, input, dim, swizzle_type, scaling_type_use_square_block_size
     )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale0,
+        name="precalculated_scale for the first output",
+    )
+    _validate_precalculated_scales(
+        quant_format,
+        input,
+        axes,
+        precalculated_scale1,
+        name="precalculated_scale for the reverse output",
+    )
+
     return infer_blockscaled_tma_outputs(
         input,
         axes,
@@ -7743,6 +7766,7 @@ def meta_quantize_tensor_dual(
         True,
         quant_block_size=quant_block_size,
         qdata_dtype=qdata_dtype,
+        is_nvfp4=quant_format == _TensorQuantFormat.NVFP4,
     )
 
 
