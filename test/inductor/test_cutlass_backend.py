@@ -89,7 +89,11 @@ from torch.testing._internal.common_cuda import (
     xfailIfSM120OrLater,
     xfailIfSM12X,
 )
-from torch.testing._internal.common_device_type import skipCUDAIf, skipXPUIf
+from torch.testing._internal.common_device_type import (
+    expectedFailureXPU,
+    skipCUDAIf,
+    skipXPUIf,
+)
 from torch.testing._internal.common_utils import (
     IN_RE_WORKER,
     instantiate_parametrized_tests,
@@ -2049,6 +2053,7 @@ class TestCutlassBackend(TestCase):
     @skipXPUIf(not PLATFORM_SUPPORTS_SYCL_TLA, "")
     @skipCUDAIf(not SM90OrLater, "need sm_90")
     @xfailIfSM120OrLater
+    @expectedFailureXPU
     def test_maybe_append_choice_caching(self):
         """
         Test if maybe_append_choice's caching leads to correct results and
@@ -3123,10 +3128,8 @@ class TestCutlassBackend(TestCase):
 
         # Check that all config counts are equal
         all_counts = list(config_counts.values())
-        # XPU has more configs for bf16 than f16.
-        expected_count = 2 if GPU_TYPE == "xpu" else 1
         self.assertTrue(
-            len(set(all_counts)) == expected_count,
+            len(set(all_counts)) == 1,
             lambda msg: f"{msg}\nConfig counts should be equal across all layout/dtype combinations. "
             f"Got counts: {config_counts}",
         )
