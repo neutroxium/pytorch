@@ -13546,7 +13546,16 @@ class AOTInductorTestABICompatibleCpu(TestCase):
         env.pop("OMP_WAIT_POLICY", None)
         env.pop("KMP_BLOCKTIME", None)
         result = subprocess.run(
-            [sys.executable, "-I", "-X", "faulthandler", "-c", source, model_path, str(size)],
+            [
+                sys.executable,
+                "-I",
+                "-X",
+                "faulthandler",
+                "-c",
+                source,
+                model_path,
+                str(size),
+            ],
             env=env,
             capture_output=True,
             text=True,
