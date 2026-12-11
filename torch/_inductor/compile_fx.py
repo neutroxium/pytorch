@@ -956,6 +956,32 @@ def maybe_disable_graph_partition(
         return contextlib.nullcontext()
 
 
+def maybe_disable_const_graph_autotune() -> AbstractContextManager[None, None]:
+    """
+    The constant-folding graph runs once at model load to pre-transform
+    weights, so autotuning it with the global settings (max-autotune,
+    coordinate descent tuning, combo-kernel benchmarking) spends compile
+    time on kernels whose runtime does not recur. Unless
+    `aot_inductor.autotune_const_graph` opts in, compile the constant
+    graph with a single default heuristic config per kernel instead.
+    """
+    if config.aot_inductor.autotune_const_graph:
+        return contextlib.nullcontext()
+    return config.patch(
+        {
+            "max_autotune": False,
+            "max_autotune_pointwise": False,
+            "max_autotune_reduction": False,
+            "max_autotune_gemm": False,
+            "coordinate_descent_tuning": False,
+            "coordinate_descent_check_all_directions": False,
+            "benchmark_combo_kernel": False,
+            "combo_kernels_autotune": 0,
+            "triton.autotune_pointwise": False,
+        }
+    )
+
+
 def fake_tensor_prop(
     gm: GraphModule,
     example_inputs: Sequence[InputType],
@@ -1823,6 +1849,7 @@ class _InProcessFxCompile(FxCompile):
                     with (
                         V.set_graph_handler(const_graph),
                         V.set_extern_kernel_nodes(extern_kernel_nodes),
+                        maybe_disable_const_graph_autotune(),
                     ):
                         if not cpp_wrapper:
                             raise AssertionError("AOT mode only supports C++ wrapper")
