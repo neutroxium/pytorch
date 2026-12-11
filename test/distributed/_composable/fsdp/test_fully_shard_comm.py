@@ -109,6 +109,7 @@ from torch.testing._internal.common_utils import (
     requires_cuda_p2p_access,
     run_tests,
     skip_but_pass_in_sandcastle_if,
+    skipIfRocmVersionLessThan,
     skipIfTorchInductor,
     TEST_WITH_ROCM,
     TestCase,
@@ -3757,6 +3758,178 @@ class TestFullyShardCommunication(_FullyShardPrefetchBase, FSDPTestContinuous):
                 "record_stream must not be called when the backend does not advertise "
                 "_needs_record_stream_on_free",
             )
+
+
+class TestFullyShardGradRelease(FSDPTest):
+    @property
+    def world_size(self) -> int:
+        return min(4, torch.get_device_module(device).device_count())
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests the CUDA caching allocator")
+    @skipIfRocmVersionLessThan((7, 0))
+    def test_release_waits_for_grad_reader(self):
+        # The sharded gradients come from a communication stream. With
+        # expandable segments, releasing a free block unmaps it after syncing
+        # only its allocation stream, so a release right after zero_grad must
+        # still wait for the optimizer's pending read on the current stream.
+        torch.cuda.memory._set_allocator_settings("expandable_segments:True")
+        try:
+            self.run_subtests(
+                {"reduce_dtype": [None, torch.bfloat16]},
+                self._test_release_waits_for_grad_reader,
+            )
+        finally:
+            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    def _test_release_waits_for_grad_reader(self, reduce_dtype: torch.dtype | None):
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
+        mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
+        for layer in model:
+            fully_shard(layer, mp_policy=mp_policy)
+        fully_shard(model, mp_policy=mp_policy)
+        model.to(device)
+        model(torch.randn(8, 1024, device=device)).sum().backward()
+        grads = [param.grad.to_local() for param in model.parameters()]
+        # Warm up the reader's kernels, since a lazy module load syncs the
+        # device. Then release every other free block, so that the release below
+        # cannot sync the current stream first by unmapping one of its blocks.
+        ref_sums = torch.stack([grad.sum() for grad in grads])
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+        current_stream = torch.cuda.current_stream()
+        torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+        grad_sums = torch.stack([grad.sum() for grad in grads])
+        del grads
+        model.zero_grad()
+        torch.cuda.empty_cache()
+        self.assertTrue(
+            current_stream.query(),
+            "empty_cache released the sharded gradients before their reader finished",
+        )
+        self.assertEqual(grad_sums, ref_sums)
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests the CUDA caching allocator")
+    def test_reuse_waits_for_grad_reader(self):
+        # The allocator returns a freed block to the stream that allocated it,
+        # with regular and with expandable segments. An allocation on the
+        # reduce-scatter stream right after zero_grad gets the gradients' block,
+        # so its write must still wait for the optimizer's pending read on the
+        # current stream.
+        self.run_subtests(
+            {
+                "reduce_dtype": [None, torch.bfloat16],
+                "expandable_segments": [False, True],
+            },
+            self._test_reuse_waits_for_grad_reader,
+        )
+
+    def _test_reuse_waits_for_grad_reader(
+        self, reduce_dtype: torch.dtype | None, expandable_segments: bool
+    ):
+        torch.cuda.memory._set_allocator_settings(
+            f"expandable_segments:{expandable_segments}"
+        )
+        try:
+            torch.manual_seed(42)
+            # Large enough that each gradient block has a segment of its own, so
+            # the same-size allocations below land on the freed gradients
+            model = nn.Sequential(
+                *[nn.Linear(4096, 4096, bias=False) for _ in range(3)]
+            )
+            mp_policy = MixedPrecisionPolicy(reduce_dtype=reduce_dtype)
+            for layer in model:
+                fully_shard(layer, mp_policy=mp_policy)
+            fully_shard(model, mp_policy=mp_policy)
+            model.to(device)
+            model(torch.randn(8, 4096, device=device)).sum().backward()
+            grads = [param.grad.to_local() for param in model.parameters()]
+            block_nbytes = {
+                grad.untyped_storage().data_ptr(): grad.untyped_storage().nbytes()
+                for grad in grads
+            }
+            reduce_scatter_stream = (
+                model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
+            )
+            # Warm up the reader's and the writer's kernels, since a lazy module
+            # load syncs the device. Then release every other free block, so
+            # that the allocations below get the gradients' blocks.
+            ref_sums = torch.stack([grad.sum() for grad in grads])
+            with torch.cuda.stream(reduce_scatter_stream):
+                torch.full((1,), 255, dtype=torch.uint8, device=device)
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+            torch.cuda._sleep(int(500 * get_cycles_per_ms()))
+            grad_sums = torch.stack([grad.sum() for grad in grads])
+            del grads
+            model.zero_grad()
+            with torch.cuda.stream(reduce_scatter_stream):
+                new_tensors = [
+                    torch.full((nbytes,), 255, dtype=torch.uint8, device=device)
+                    for nbytes in block_nbytes.values()
+                ]
+            new_ranges = [
+                (tensor.data_ptr(), tensor.data_ptr() + tensor.numel())
+                for tensor in new_tensors
+            ]
+            self.assertTrue(
+                all(
+                    any(start < ptr + nbytes and ptr < end for start, end in new_ranges)
+                    for ptr, nbytes in block_nbytes.items()
+                ),
+                "the allocations on the reduce-scatter stream did not reuse the gradients' blocks",
+            )
+            self.assertEqual(grad_sums, ref_sums)
+        finally:
+            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(device.type != "cuda", "Tests CUDA graph capture")
+    def test_free_grads_in_graph_capture(self):
+        # Freeing the sharded gradients inside a CUDA graph capture runs their
+        # finalizers during the capture. Their wait is captured, not skipped, so
+        # it joins the reduce-scatter stream to the capture, and the capture,
+        # its replays and later eager steps must still work.
+        torch.manual_seed(42)
+        model = nn.Sequential(*[nn.Linear(1024, 1024, bias=False) for _ in range(3)])
+        for layer in model:
+            fully_shard(layer)
+        fully_shard(model)
+        model.to(device)
+        inp = torch.randn(8, 1024, device=device)
+        model(inp).sum().backward()
+        storage_refs = [
+            weakref.ref(param.grad.to_local().untyped_storage())
+            for param in model.parameters()
+        ]
+        ref_grads = [param.grad.to_local().clone() for param in model.parameters()]
+        reduce_scatter_stream = model._get_fsdp_state()._comm_ctx.reduce_scatter_stream
+        torch.cuda.synchronize()
+
+        num_replays = torch.zeros(1, device=device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            model.zero_grad()
+            freed_in_capture = all(ref() is None for ref in storage_refs)
+            with torch.cuda.stream(reduce_scatter_stream):
+                waited_in_capture = torch.cuda.is_current_stream_capturing()
+            num_replays.add_(1)
+        self.assertTrue(freed_in_capture)
+        self.assertTrue(
+            waited_in_capture, "the finalizers skipped their wait during the capture"
+        )
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize()
+        self.assertEqual(num_replays.item(), 3)
+
+        model(inp).sum().backward()
+        for param, ref_grad in zip(model.parameters(), ref_grads):
+            self.assertEqual(param.grad.to_local(), ref_grad)
 
 
 class TestFullyShardPrefetchReshardToInt(_FullyShardPrefetchBase, FSDPTest):
